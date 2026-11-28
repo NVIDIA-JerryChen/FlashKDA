@@ -76,6 +76,8 @@ bash tests/test.sh
 - `tests/test_fwd.py` — correctness tests (exact match against the torch reference; compared with `flash-linear-attention`)
 - `tests/test_replay.py` — `flash_kda.replay` prefill/decode bit-for-bit against one `flash_kda.fwd` call over the whole sequence
 - `tests/test_replay64.py` — `flash_kda.replay64` prefill/decode bit-for-bit against one `flash_kda.replay64.fwd64` call
+- `tests/test_replay_cp.py` — `flash_kda.replay_cp` (context parallelism) with the chain of ranks simulated on one GPU
+- `tests/replay_cp_dist.py` — the same over NCCL: `torchrun --standalone --nproc-per-node=<G> tests/replay_cp_dist.py`
 
 
 ## Kernel API
@@ -145,6 +147,27 @@ replay64.prefill(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound, stat
                  context_lens_cpu=ctx, cu_seqlens_cpu=cu_host)       # host plan; omit both for the device plan
 replay64.decode(q1, k1, v1, g1, beta1, scale, out1, A_log, dt_bias, lower_bound, state)
 final = replay64.final_state(state, A_log, dt_bias, lower_bound)   # == fwd64's final_state; state unchanged
+```
+
+### `flash_kda.replay_cp`: context parallelism by state relay
+
+`flash_kda.replay_cp.prefill` spreads the tokens of every sequence over the ranks of a process group (one contiguous
+span per rank, in chain order), for `flash_kda.replay` and `flash_kda.replay64` states alike. Each rank appends its own
+spans with the module's unmodified `prefill` and passes the WHOLE replay state (`S`, the raw rows of the open chunk,
+`pos`) to the next rank as raw bytes; the last rank of the chain ends with the states that `decode` continues from.
+Spans can be cut anywhere, so outputs, final states and the decode after them are bit-for-bit the single-GPU ones (ONE
+`fwd` / `fwd64` call over each whole sequence) for any number of ranks. No kernel is added or changed. The chain is
+serial: CP spreads tokens and memory over GPUs, it does not shorten the KDA work of one sequence. Design, contract and
+results: [docs/20261128-replay-cp.md](docs/20261128-replay-cp.md).
+
+```python
+from flash_kda import replay, replay_cp        # same calls with replay64 states
+
+state = replay.alloc_state(num_slots, H)        # this rank's pool
+# q, k, v, g, beta, out: THIS rank's span of every sequence, packed [1, T_local, H, 128] (spans may be empty)
+replay_cp.prefill(q, k, v, g, beta, scale, out, A_log, dt_bias, lower_bound, state,
+                  cu_seqlens=cu_local, slot_ids=slots, group=cp_group)    # chain = ranks 0..P-1 of cp_group
+# the last rank decodes; replay_cp.send_state / recv_state move states to another rank
 ```
 
 ## Development
